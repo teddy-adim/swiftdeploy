@@ -1,0 +1,35 @@
+events {}
+
+http {
+    log_format swiftdeploy '$time_iso8601 | $status | ${request_time}s | $upstream_addr | $request';
+
+    access_log /var/log/nginx/access.log swiftdeploy;
+
+    upstream swiftdeploy_app {
+        server app:{{ service_port }};
+    }
+
+    server {
+        listen 8080;
+
+        proxy_connect_timeout {{ proxy_timeout }};
+        proxy_send_timeout {{ proxy_timeout }};
+        proxy_read_timeout {{ proxy_timeout }};
+
+        location / {
+            proxy_pass http://swiftdeploy_app;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+
+            add_header X-Deployed-By swiftdeploy always;
+           
+        }
+
+        error_page 502 503 504 /custom_error.json;
+
+        location = /custom_error.json {
+            default_type application/json;
+            return 503 '{"error":"upstream unavailable","code":"503","service":"swiftdeploy","contact":"devops@example.com"}';
+        }
+    }
+}
