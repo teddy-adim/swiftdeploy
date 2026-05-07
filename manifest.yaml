@@ -7,7 +7,7 @@ nginx:
   proxy_timeout: 5s
 services:
   image: swift-deploy-1-node:latest
-  mode: stable
+  mode: canary
   port: 3000
   restart_policy: unless-stopped
   version: 1.0.0

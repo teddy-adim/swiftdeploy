@@ -36,7 +36,24 @@ services:
     networks:
       - swiftdeploy-network
     restart: {{ restart_policy }}
-   
+
+  opa:
+    image: openpolicyagent/opa:latest
+    container_name: swiftdeploy-opa
+    command:
+      - "run"
+      - "--server"
+      - "--addr=0.0.0.0:8181"
+      - "--log-level=error"
+      - "/policies"
+    ports:
+      - "127.0.0.1:8181:8181"
+    volumes:
+      - ./policies:/policies:ro
+    networks:
+      - swiftdeploy-network
+    restart: {{ restart_policy }}
+
 networks:
   swiftdeploy-network:
     name: {{ network_name }}

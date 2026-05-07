@@ -13,23 +13,40 @@ http {
         listen 8080;
 
         proxy_connect_timeout {{ proxy_timeout }};
-        proxy_send_timeout {{ proxy_timeout }};
-        proxy_read_timeout {{ proxy_timeout }};
+        proxy_send_timeout    {{ proxy_timeout }};
+        proxy_read_timeout    {{ proxy_timeout }};
 
         location / {
             proxy_pass http://swiftdeploy_app;
-            proxy_set_header Host $host;
-            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header Host        $host;
+            proxy_set_header X-Real-IP   $remote_addr;
 
             add_header X-Deployed-By swiftdeploy always;
-           
+
+            # Forward X-Mode set by the upstream app
+            proxy_pass_header X-Mode;
         }
 
-        error_page 502 503 504 /custom_error.json;
+        error_page 502 /error_502.json;
+        error_page 503 /error_503.json;
+        error_page 504 /error_504.json;
 
-        location = /custom_error.json {
+        location = /error_502.json {
+            internal;
             default_type application/json;
-            return 503 '{"error":"upstream unavailable","code":"503","service":"swiftdeploy","contact":"devops@example.com"}';
+            return 502 '{"error":"Bad Gateway","code":"502","service":"swiftdeploy","contact":"devops@example.com"}';
+        }
+
+        location = /error_503.json {
+            internal;
+            default_type application/json;
+            return 503 '{"error":"Service Unavailable","code":"503","service":"swiftdeploy","contact":"devops@example.com"}';
+        }
+
+        location = /error_504.json {
+            internal;
+            default_type application/json;
+            return 504 '{"error":"Gateway Timeout","code":"504","service":"swiftdeploy","contact":"devops@example.com"}';
         }
     }
 }

@@ -1,22 +1,33 @@
 #!/usr/bin/env python
 
 import sys
-import yaml
+import os
+import re
+import json
+import shutil
 import socket
 import subprocess
 import time
-import requests
+import yaml
+from datetime import datetime
 from pathlib import Path
 from jinja2 import Template
 
-ROOT = Path(__file__).parent
+try:
+    import requests
+except ImportError:
+    print("Missing 'requests' library. Run: pip install requests")
+    sys.exit(1)
 
+ROOT = Path(__file__).parent
 MANIFEST_FILE = ROOT / "manifest.yaml"
 COMPOSE_TEMPLATE = ROOT / "templates" / "docker-compose.yml.j2"
 NGINX_TEMPLATE = ROOT / "templates" / "nginx.conf.j2"
-
 COMPOSE_OUTPUT = ROOT / "docker-compose.yml"
 NGINX_OUTPUT = ROOT / "nginx.conf"
+HISTORY_FILE = ROOT / "history.jsonl"
+AUDIT_REPORT = ROOT / "audit_report.md"
+OPA_URL = "http://localhost:8181"
 
 
 # ---------------------------
@@ -30,7 +41,7 @@ def load_manifest():
 
 def save_manifest(manifest):
     with open(MANIFEST_FILE, "w") as f:
-        yaml.dump(manifest, f)
+        yaml.dump(manifest, f, default_flow_style=False)
 
 
 def render_template(path, values):
@@ -46,11 +57,9 @@ def build_values(m):
         "mode": m["services"].get("mode", "stable"),
         "version": m["services"].get("version", "1.0.0"),
         "restart_policy": m["services"].get("restart_policy", "unless-stopped"),
-
         "nginx_image": m["nginx"]["image"],
         "nginx_port": m["nginx"]["port"],
         "proxy_timeout": m["nginx"].get("proxy_timeout", "5s"),
-
         "network_name": m["network"]["name"],
         "network_driver": m["network"]["driver_type"],
     }
@@ -61,6 +70,202 @@ def check_port_free(port):
         return s.connect_ex(("127.0.0.1", int(port))) != 0
 
 
+def get_host_stats():
+    """Return (disk_free_gb, cpu_load, mem_free_gb) from host."""
+    disk = shutil.disk_usage("/")
+    disk_free_gb = round(disk.free / (1024 ** 3), 2)
+
+    try:
+        cpu_load = round(os.getloadavg()[0], 4)
+    except AttributeError:
+        # Windows: no getloadavg — use wmic
+        try:
+            result = subprocess.run(
+                ["wmic", "cpu", "get", "loadpercentage", "/value"],
+                capture_output=True, text=True, timeout=5,
+            )
+            m = re.search(r"LoadPercentage=(\d+)", result.stdout)
+            cpu_load = float(m.group(1)) / 100.0 if m else 0.0
+        except Exception:
+            cpu_load = 0.0
+
+    try:
+        with open("/proc/meminfo") as f:
+            mem_info = {}
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2:
+                    mem_info[parts[0].rstrip(":")] = int(parts[1])
+        mem_free_gb = round((mem_info.get("MemAvailable", 0) * 1024) / (1024 ** 3), 2)
+    except Exception:
+        mem_free_gb = 0.0
+
+    return disk_free_gb, cpu_load, mem_free_gb
+
+
+def calculate_p99(buckets, inf_count):
+    """Compute P99 via linear interpolation over Prometheus histogram buckets."""
+    if not buckets or inf_count == 0:
+        return 0.0
+    target = 0.99 * inf_count
+    prev_le, prev_count = 0.0, 0.0
+    for le, count in sorted(buckets.items()):
+        if count >= target:
+            if count == prev_count:
+                return le
+            frac = (target - prev_count) / (count - prev_count)
+            return prev_le + frac * (le - prev_le)
+        prev_le, prev_count = le, count
+    return sorted(buckets.keys())[-1]
+
+
+def scrape_metrics(port):
+    """
+    Fetch /metrics via nginx port and return a parsed dict, or (None, error_str).
+    """
+    try:
+        res = requests.get(f"http://localhost:{port}/metrics", timeout=5)
+        res.raise_for_status()
+    except requests.exceptions.ConnectionError:
+        return None, "service not reachable (connection refused)"
+    except requests.exceptions.Timeout:
+        return None, "service timed out fetching /metrics"
+    except requests.exceptions.HTTPError as e:
+        return None, f"HTTP error from /metrics: {e}"
+    except Exception as e:
+        return None, f"unexpected error fetching /metrics: {e}"
+
+    total, errors, buckets, inf_count = 0.0, 0.0, {}, 0.0
+    uptime, app_mode_val, chaos_val = 0, 0, 0
+
+    for line in res.text.splitlines():
+        if line.startswith("#"):
+            continue
+        if line.startswith("http_requests_total{"):
+            parts = line.rsplit(" ", 1)
+            val = float(parts[1]) if len(parts) > 1 else 0.0
+            total += val
+            if 'status_code="5' in line:
+                errors += val
+        elif line.startswith("http_request_duration_seconds_bucket{"):
+            parts = line.rsplit(" ", 1)
+            count = float(parts[1]) if len(parts) > 1 else 0.0
+            if 'le="+Inf"' in line:
+                inf_count = count
+            else:
+                m = re.search(r'le="([^"]+)"', line)
+                if m:
+                    buckets[float(m.group(1))] = count
+        elif line.startswith("app_uptime_seconds "):
+            uptime = int(float(line.split()[1]))
+        elif line.startswith("app_mode "):
+            app_mode_val = int(float(line.split()[1]))
+        elif line.startswith("chaos_active "):
+            chaos_val = int(float(line.split()[1]))
+
+    return {
+        "total": total,
+        "error_rate": (errors / total) if total > 0 else 0.0,
+        "p99": calculate_p99(buckets, inf_count),
+        "uptime": uptime,
+        "app_mode": app_mode_val,
+        "chaos": chaos_val,
+    }, None
+
+
+def query_opa(domain, input_data):
+    """
+    POST input_data to OPA domain policy.
+    Returns (decision_dict, None) on success or (None, error_str) on any failure.
+    Each failure mode produces a distinct message.
+    """
+    url = f"{OPA_URL}/v1/data/swiftdeploy/{domain}/decision"
+    try:
+        res = requests.post(url, json={"input": input_data}, timeout=3)
+    except requests.exceptions.ConnectionError:
+        return None, "OPA not reachable — connection refused (is the stack running?)"
+    except requests.exceptions.Timeout:
+        return None, "OPA request timed out after 3s"
+    except Exception as e:
+        return None, f"OPA request failed unexpectedly: {type(e).__name__}: {e}"
+
+    if res.status_code == 404:
+        return None, f"OPA policy '{domain}' not found (check policies/ directory)"
+    if res.status_code != 200:
+        return None, f"OPA returned unexpected HTTP {res.status_code}"
+
+    try:
+        result = res.json().get("result")
+    except ValueError:
+        return None, "OPA returned non-JSON body"
+
+    if result is None:
+        return None, "OPA returned no result — policy may not be loaded or compiled"
+
+    return result, None
+
+
+def check_infrastructure_policy():
+    """
+    Query OPA infrastructure policy with host stats.
+    Returns True to proceed, False to block.
+    Never raises — all OPA failures are caught and reported.
+    """
+    disk_free_gb, cpu_load, mem_free_gb = get_host_stats()
+    print(f"   Host — disk free: {disk_free_gb}GB | CPU load: {cpu_load} | mem free: {mem_free_gb}GB")
+
+    decision, err = query_opa("infrastructure", {
+        "check_type": "pre_deploy",
+        "disk_free_gb": disk_free_gb,
+        "cpu_load": cpu_load,
+        "mem_free_gb": mem_free_gb,
+    })
+
+    if err:
+        print(f"⚠️  Infrastructure policy skipped: {err}")
+        return True
+
+    if decision["allow"]:
+        print(f"✅ Infrastructure policy passed: {decision['reason']}")
+        return True
+
+    print(f"❌ Infrastructure policy FAILED: {decision['reason']}")
+    return False
+
+
+def check_canary_policy(port):
+    """
+    Scrape /metrics, compute error rate + P99, query OPA canary policy.
+    Returns True to proceed, False to block.
+    Never raises.
+    """
+    metrics, err = scrape_metrics(port)
+    if err:
+        print(f"⚠️  Canary policy skipped — cannot fetch metrics: {err}")
+        return True
+
+    error_rate = metrics["error_rate"]
+    p99 = metrics["p99"]
+    print(f"   Canary metrics — error rate: {error_rate * 100:.2f}% | P99: {p99 * 1000:.1f}ms")
+
+    decision, err = query_opa("canary", {
+        "check_type": "pre_promote",
+        "error_rate": error_rate,
+        "p99_latency_seconds": p99,
+    })
+
+    if err:
+        print(f"⚠️  Canary policy skipped: {err}")
+        return True
+
+    if decision["allow"]:
+        print(f"✅ Canary policy passed: {decision['reason']}")
+        return True
+
+    print(f"❌ Canary policy FAILED: {decision['reason']}")
+    return False
+
+
 # ---------------------------
 # init
 # ---------------------------
@@ -68,10 +273,8 @@ def check_port_free(port):
 def init():
     manifest = load_manifest()
     values = build_values(manifest)
-
     COMPOSE_OUTPUT.write_text(render_template(COMPOSE_TEMPLATE, values))
     NGINX_OUTPUT.write_text(render_template(NGINX_TEMPLATE, values))
-
     print("✅ Generated docker-compose.yml")
     print("✅ Generated nginx.conf")
 
@@ -98,38 +301,33 @@ def validate():
         ("network", "name"),
         ("network", "driver_type"),
     ]
-
     for sec, key in required:
-        if sec not in manifest or key not in manifest[sec]:
-            print(f"❌ Missing {sec}.{key}")
+        val = (manifest.get(sec) or {}).get(key)
+        if not val:
+            print(f"❌ Missing or empty: {sec}.{key}")
             failed = True
 
     if not failed:
         print("✅ Required fields OK")
 
-    # Docker image check
     image = manifest["services"]["image"]
     result = subprocess.run(
         ["docker", "image", "inspect", image],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
-
     if result.returncode == 0:
         print("✅ Docker image exists")
     else:
-        print("❌ Docker image missing")
+        print(f"❌ Docker image not found: {image}")
         failed = True
 
-    # Port check
     port = manifest["nginx"]["port"]
     if check_port_free(port):
-        print(f"✅ Port {port} is free")
+        print(f"✅ Nginx port {port} is free")
     else:
-        print(f"❌ Port {port} in use")
+        print(f"❌ Nginx port {port} is already in use")
         failed = True
 
-    # Nginx syntax check
     if not NGINX_OUTPUT.exists():
         init()
 
@@ -139,16 +337,14 @@ def validate():
             "--add-host", "app:127.0.0.1",
             "-v", f"{NGINX_OUTPUT}:/etc/nginx/nginx.conf:ro",
             manifest["nginx"]["image"],
-            "nginx", "-t"
+            "nginx", "-t",
         ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
-
     if nginx_test.returncode == 0:
-        print("✅ nginx.conf valid")
+        print("✅ nginx.conf syntax valid")
     else:
-        print("❌ nginx.conf invalid")
+        print("❌ nginx.conf syntax invalid")
         failed = True
 
     if failed:
@@ -164,16 +360,19 @@ def validate():
 
 def deploy():
     print("🚀 Deploying...")
-
     validate()
-    init()
 
+    print("\n🔍 Pre-deploy policy checks...")
+    if not check_infrastructure_policy():
+        print("❌ Deployment aborted — infrastructure policy violation")
+        sys.exit(1)
+
+    init()
     subprocess.run(["docker", "compose", "up", "-d"])
 
     manifest = load_manifest()
     port = manifest["nginx"]["port"]
-
-    print("⏳ Waiting for health...")
+    print("⏳ Waiting for health check...")
 
     start = time.time()
     while time.time() - start < 60:
@@ -182,11 +381,11 @@ def deploy():
             if r.status_code == 200:
                 print("✅ Deployment healthy")
                 return
-        except:
+        except Exception:
             pass
         time.sleep(2)
 
-    print("❌ Deployment timeout")
+    print("❌ Deployment timed out after 60s")
     sys.exit(1)
 
 
@@ -196,41 +395,42 @@ def deploy():
 
 def promote(mode):
     if mode not in ["stable", "canary"]:
-        print("❌ Use: promote stable|canary")
+        print("❌ Usage: promote [stable|canary]")
         sys.exit(1)
 
     manifest = load_manifest()
-
-    print(f"🔁 Promoting to {mode}...")
-
-    # update manifest
-    manifest["services"]["mode"] = mode
-    save_manifest(manifest)
-
-    # regenerate config
-    init()
-
-    # restart ONLY app container
-    subprocess.run(["docker", "compose", "up", "-d", "--no-deps", "--force-recreate", "app"])
-
     port = manifest["nginx"]["port"]
 
-    print("⏳ Verifying new mode...")
+    print(f"🔁 Promoting to {mode}...")
+    print("\n🔍 Pre-promote policy checks...")
 
+    if not check_canary_policy(port):
+        print("❌ Promotion aborted — canary policy violation")
+        sys.exit(1)
+
+    manifest["services"]["mode"] = mode
+    save_manifest(manifest)
+    init()
+
+    subprocess.run(["docker", "compose", "up", "-d", "--no-deps", "--force-recreate", "app"])
+
+    print("⏳ Verifying new mode via /healthz...")
     for _ in range(10):
         try:
-            r = requests.get(f"http://localhost:{port}/", timeout=2)
-            if mode == "canary" and r.headers.get("X-Mode") == "canary":
-                print("✅ Canary active")
-                return
-            elif mode == "stable" and "X-Mode" not in r.headers:
-                print("✅ Stable active")
-                return
-        except:
+            r = requests.get(f"http://localhost:{port}/healthz", timeout=2)
+            if r.status_code == 200:
+                data = r.json()
+                if mode == "canary" and r.headers.get("X-Mode") == "canary":
+                    print(f"✅ Canary active — uptime: {data.get('uptime', 0)}s")
+                    return
+                elif mode == "stable" and "X-Mode" not in r.headers:
+                    print(f"✅ Stable active — uptime: {data.get('uptime', 0)}s")
+                    return
+        except Exception:
             pass
         time.sleep(2)
 
-    print("❌ Promote verification failed")
+    print("❌ Promote verification failed — mode did not switch within 20s")
     sys.exit(1)
 
 
@@ -240,18 +440,250 @@ def promote(mode):
 
 def teardown(clean=False):
     print("🧹 Tearing down...")
-
     subprocess.run(["docker", "compose", "down", "-v"])
 
     if clean:
-        if COMPOSE_OUTPUT.exists():
-            COMPOSE_OUTPUT.unlink()
-        if NGINX_OUTPUT.exists():
-            NGINX_OUTPUT.unlink()
-
-        print("🗑️ Removed generated files")
+        for f in [COMPOSE_OUTPUT, NGINX_OUTPUT]:
+            if f.exists():
+                f.unlink()
+        print("🗑️  Removed generated configs")
 
     print("✅ Teardown complete")
+
+
+# ---------------------------
+# status
+# ---------------------------
+
+def status():
+    """Live-refreshing dashboard — scrapes /metrics every 5s and logs to history.jsonl."""
+    manifest = load_manifest()
+    port = manifest["nginx"]["port"]
+
+    prev_total = 0.0
+    prev_time = time.time()
+    first_run = True
+
+    print("SwiftDeploy Status Dashboard — Ctrl+C to exit")
+
+    while True:
+        try:
+            now = time.time()
+            elapsed = now - prev_time
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+            if not first_run:
+                os.system("cls" if os.name == "nt" else "clear")
+            first_run = False
+
+            metrics, metrics_err = scrape_metrics(port)
+
+            print(f"=== SwiftDeploy Status === {ts}")
+            print()
+
+            if metrics_err:
+                print(f"⚠️  Service metrics unavailable: {metrics_err}")
+            else:
+                total = metrics["total"]
+                reqs_per_sec = max(0.0, (total - prev_total) / elapsed) if elapsed > 0 else 0.0
+                prev_total = total
+                prev_time = now
+
+                mode_str = "canary" if metrics["app_mode"] == 1 else "stable"
+                chaos_str = {0: "none", 1: "slow", 2: "error"}.get(metrics["chaos"], "unknown")
+
+                print(f"  Mode:         {mode_str}")
+                print(f"  Uptime:       {metrics['uptime']}s")
+                print(f"  Chaos:        {chaos_str}")
+                print()
+                print(f"  Throughput:   {reqs_per_sec:.2f} req/s")
+                print(f"  P99 Latency:  {metrics['p99'] * 1000:.1f}ms")
+                print(f"  Error Rate:   {metrics['error_rate'] * 100:.2f}%")
+                print(f"  Total Reqs:   {int(total)}")
+                print()
+
+            # Policy compliance
+            disk_free_gb, cpu_load, mem_free_gb = get_host_stats()
+            infra_dec, infra_err = query_opa("infrastructure", {
+                "check_type": "status",
+                "disk_free_gb": disk_free_gb,
+                "cpu_load": cpu_load,
+                "mem_free_gb": mem_free_gb,
+            })
+            canary_dec, canary_err = query_opa("canary", {
+                "check_type": "status",
+                "error_rate": metrics["error_rate"] if metrics else 0.0,
+                "p99_latency_seconds": metrics["p99"] if metrics else 0.0,
+            })
+
+            def policy_line(name, dec, err):
+                if err:
+                    return f"  {name}: ⚠️  unavailable — {err}"
+                icon = "✅ PASS" if dec["allow"] else "❌ FAIL"
+                return f"  {name}: {icon} — {dec['reason']}"
+
+            print("--- Policy Compliance ---")
+            print(policy_line("Infrastructure", infra_dec, infra_err))
+            print(policy_line("Canary Safety ", canary_dec, canary_err))
+            print()
+
+            # Append to history.jsonl
+            if metrics:
+                record = {
+                    "timestamp": ts,
+                    "mode": mode_str,
+                    "chaos": chaos_str,
+                    "reqs_per_sec": round(reqs_per_sec, 4),
+                    "error_rate": round(metrics["error_rate"], 6),
+                    "p99_latency_seconds": round(metrics["p99"], 4),
+                    "total_requests": int(metrics["total"]),
+                    "uptime_seconds": metrics["uptime"],
+                    "host": {
+                        "disk_free_gb": disk_free_gb,
+                        "cpu_load": cpu_load,
+                        "mem_free_gb": mem_free_gb,
+                    },
+                    "policy": {
+                        "infrastructure": infra_dec if infra_dec else {"allow": None, "reason": infra_err},
+                        "canary": canary_dec if canary_dec else {"allow": None, "reason": canary_err},
+                    },
+                }
+                with open(HISTORY_FILE, "a") as f:
+                    f.write(json.dumps(record) + "\n")
+                print(f"  Logged → history.jsonl | Next refresh in 5s...")
+
+            time.sleep(5)
+
+        except KeyboardInterrupt:
+            print("\nStatus monitoring stopped.")
+            break
+
+
+# ---------------------------
+# audit
+# ---------------------------
+
+def audit():
+    """Parse history.jsonl and generate audit_report.md."""
+    if not HISTORY_FILE.exists():
+        print("⚠️  No history.jsonl found. Run 'swiftdeploy status' first to collect data.")
+        sys.exit(1)
+
+    records = []
+    with open(HISTORY_FILE) as f:
+        for i, line in enumerate(f, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError as e:
+                print(f"⚠️  Skipping malformed record on line {i}: {e}")
+
+    if not records:
+        print("⚠️  history.jsonl contains no valid records.")
+        sys.exit(1)
+
+    # Detect timeline events
+    timeline = []
+    prev_mode = prev_chaos = None
+    for r in records:
+        mode = r.get("mode", "unknown")
+        chaos = r.get("chaos", "none")
+        event = None
+        if prev_mode is not None and mode != prev_mode:
+            event = f"Mode changed: {prev_mode} → {mode}"
+        elif prev_chaos is not None and chaos != prev_chaos:
+            event = f"Chaos changed: {prev_chaos} → {chaos}"
+        if event:
+            timeline.append({
+                "timestamp": r.get("timestamp", ""),
+                "event": event,
+                "mode": mode,
+                "chaos": chaos,
+                "reqs_per_sec": r.get("reqs_per_sec", 0),
+                "error_rate": r.get("error_rate", 0),
+                "p99_latency_seconds": r.get("p99_latency_seconds", 0),
+            })
+        prev_mode, prev_chaos = mode, chaos
+
+    # Collect policy violations
+    violations = []
+    for r in records:
+        policy = r.get("policy", {})
+        for domain in ["infrastructure", "canary"]:
+            dec = policy.get(domain, {})
+            if dec.get("allow") is False:
+                violations.append({
+                    "timestamp": r.get("timestamp", ""),
+                    "domain": domain.capitalize(),
+                    "reason": dec.get("reason", "Unknown"),
+                })
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    lines = [
+        "# SwiftDeploy Audit Report",
+        "",
+        f"**Generated:** {now_str}  ",
+        f"**Records analysed:** {len(records)}  ",
+        f"**Period:** {records[0].get('timestamp', 'N/A')} → {records[-1].get('timestamp', 'N/A')}",
+        "",
+        "---",
+        "",
+        "## Timeline",
+        "",
+    ]
+
+    if timeline:
+        lines += [
+            "| Timestamp | Event | Mode | Chaos | Req/s | Error Rate | P99 Latency |",
+            "| --------- | ----- | ---- | ----- | ----: | ---------: | ----------: |",
+        ]
+        for t in timeline:
+            lines.append(
+                f"| {t['timestamp']} | {t['event']} | {t['mode']} | {t['chaos']} "
+                f"| {t['reqs_per_sec']:.2f} | {t['error_rate'] * 100:.2f}% "
+                f"| {t['p99_latency_seconds'] * 1000:.1f}ms |"
+            )
+    else:
+        lines.append("_No mode or chaos changes detected during recorded period._")
+
+    lines += [
+        "",
+        "---",
+        "",
+        "## Policy Violations",
+        "",
+    ]
+
+    if violations:
+        lines += [
+            "| Timestamp | Domain | Reason |",
+            "| --------- | ------ | ------ |",
+        ]
+        for v in violations:
+            lines.append(f"| {v['timestamp']} | {v['domain']} | {v['reason']} |")
+    else:
+        lines.append("_No policy violations recorded during this period._")
+
+    lines += [
+        "",
+        "---",
+        "",
+        "## Summary",
+        "",
+        "| Metric | Value |",
+        "| ------ | ----: |",
+        f"| Total scrapes | {len(records)} |",
+        f"| Mode changes | {sum(1 for t in timeline if 'Mode changed' in t['event'])} |",
+        f"| Chaos injections | {sum(1 for t in timeline if 'Chaos changed' in t['event'] and t['chaos'] not in ['none'])} |",
+        f"| Policy violations | {len(violations)} |",
+        "",
+    ]
+
+    AUDIT_REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"✅ Audit report generated: audit_report.md")
+    print(f"   Records: {len(records)} | Violations: {len(violations)} | Timeline events: {len(timeline)}")
 
 
 # ---------------------------
@@ -260,32 +692,31 @@ def teardown(clean=False):
 
 def main():
     if len(sys.argv) < 2:
-        print("Usage: ./swiftdeploy [init|validate|deploy|promote|teardown]")
+        print("Usage: ./swiftdeploy [init|validate|deploy|promote|teardown|status|audit]")
         sys.exit(1)
 
     cmd = sys.argv[1]
 
     if cmd == "init":
         init()
-
     elif cmd == "validate":
         validate()
-
     elif cmd == "deploy":
         deploy()
-
     elif cmd == "promote":
         if len(sys.argv) < 3:
-            print("Usage: promote [stable|canary]")
+            print("Usage: ./swiftdeploy promote [stable|canary]")
             sys.exit(1)
         promote(sys.argv[2])
-
     elif cmd == "teardown":
-        clean = "--clean" in sys.argv
-        teardown(clean)
-
+        teardown("--clean" in sys.argv)
+    elif cmd == "status":
+        status()
+    elif cmd == "audit":
+        audit()
     else:
         print(f"Unknown command: {cmd}")
+        print("Usage: ./swiftdeploy [init|validate|deploy|promote|teardown|status|audit]")
         sys.exit(1)
 
 
